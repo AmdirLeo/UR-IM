@@ -1,6 +1,7 @@
 import asyncpg
 import json
 from core.exceptions import GroupException, GroupErrors
+from schemas.group import AnnouncementItem
 
 # Sonar
 QUERY_GET_MEMBER_ROLE = "SELECT role FROM conversation_member WHERE conversation_id = $1 AND member_user_id = $2;"
@@ -17,6 +18,20 @@ QUERY_GET_CONVERSATION_LIST = """
     WHERE cm.member_user_id = $1
     -- NULLS LAST 保证新建的、还没发过消息的群排在最下面
     ORDER BY c.last_msg_time DESC NULLS LAST;
+"""
+
+QUERY_GET_GROUP_ANNOUNCEMENTS = """
+    SELECT
+        a.announcement_id,
+        a.content,
+        EXTRACT(EPOCH FROM a.create_time)::bigint AS create_time,
+        u.username AS sender_name,
+        COUNT(*) OVER() AS total
+    FROM group_announcement a
+    LEFT JOIN "user_account" u ON a.sender_id = u.user_id
+    WHERE a.conversation_id = $1
+    ORDER BY a.is_pinned DESC, a.create_time DESC
+    OFFSET $2 LIMIT $3
 """
 
 
@@ -240,7 +255,7 @@ async def db_manage_group_role(
         QUERY_GET_MEMBER_ROLE, conversation_id, target_user_id
     )
     if not target_role:
-        raise GroupException(GroupErrors.NotInGroup)
+        raise GroupException(GroupErrors.NotInGroup, message="该成员已退出群聊")
 
     async with conn.transaction():
         if new_role == "owner":
@@ -378,7 +393,7 @@ async def db_invite_to_group(
 
 async def db_review_group_invite(
     conn: asyncpg.Connection, reviewer_id: int, invite_id: int, action: str
-) -> None:
+) -> list[int]:
     """
     审核群邀请 (对应 PUT /api/group/invite/review)
     action 必须是 'approved' 或 'ignored'
@@ -447,6 +462,12 @@ async def db_review_group_invite(
                 ON CONFLICT (conversation_id, member_user_id) DO NOTHING;
             """
             await conn.execute(insert_member, conversation_id, invitee_id)
+            return []
+
+        elif action == "ignored":
+            # 🌟 挂载点：当有人点忽略时，调用全局结算钩子！
+            rejected_ids = await db_resolve_pending_invites_for_group(conn, conversation_id)
+            return rejected_ids
 
 
 async def db_get_pending_group_invite_count(
@@ -540,20 +561,26 @@ async def db_remove_admin_invite_states(
     conn: asyncpg.Connection,
     conversation_id: int,
     admin_id: int,
-) -> None:
+) -> list[int]:
     """
     删除指定管理员在某群的所有待处理邀请审核状态记录。
     用于当管理员被撤销或群主转让后，不再参与该群入群审核。
     """
-    query = """
-        DELETE FROM group_invite_admin_state
-        WHERE admin_id = $1
-          AND invite_id IN (
-              SELECT invite_id FROM group_invite
-              WHERE conversation_id = $2 AND status = 'pending'
-          )
-    """
-    await conn.execute(query, admin_id, conversation_id)
+    async with conn.transaction():
+        query = """
+            DELETE FROM group_invite_admin_state
+            WHERE admin_id = $1
+            AND invite_id IN (
+                SELECT invite_id FROM group_invite
+                WHERE conversation_id = $2 AND status = 'pending'
+            )
+        """
+        await conn.execute(query, admin_id, conversation_id)
+
+        # 2. 🌟 挂载点：此时分母已经改变，立刻召唤“全局结算钩子”！
+        # 如果因为他的离开，剩下的管理员全是点过“忽略”的，这个申请就会当场暴毙。
+        rejected_ids = await db_resolve_pending_invites_for_group(conn, conversation_id)
+    return rejected_ids
 
 
 async def db_assert_can_quit_group(
@@ -601,8 +628,10 @@ async def db_assert_can_remove_member(
     operator_role = role_map.get(operator_id)
     target_role = role_map.get(target_user_id)
 
-    if not operator_role or not target_role:
-        raise GroupException(GroupErrors.NotInGroup)
+    if not operator_role:
+        raise GroupException(GroupErrors.NotInGroup, message="你已不在群聊中")
+    if not target_role:
+        raise GroupException(GroupErrors.NotInGroup, message="该成员已退出群聊")
 
     # 等级压制
     if operator_role == "member":
@@ -623,3 +652,183 @@ async def db_clean_group_invites(
     await conn.execute("""
         DELETE FROM group_invite WHERE conversation_id = $1
     """, conversation_id)
+
+
+async def db_get_group_announcements(
+    conn: asyncpg.Connection,
+    user_id: int,
+    conversation_id: int,
+    page: int = 1,
+    page_size: int = 20,
+) -> dict:
+    """
+    查询群公告列表，需鉴权为群成员。
+    返回包含 items、total、page、page_size 的字典。
+    """
+    # 1. 鉴权：必须是该群成员
+    role = await conn.fetchval(QUERY_GET_MEMBER_ROLE, conversation_id, user_id)
+    if not role:  # 非成员（角色不存在）
+        raise GroupException(GroupErrors.NotInGroup)
+
+    # 2. 分页查询
+    offset = (page - 1) * page_size
+    rows = await conn.fetch(
+        QUERY_GET_GROUP_ANNOUNCEMENTS,
+        conversation_id,
+        offset,
+        page_size,
+    )
+
+    # 3. 提取总数（从窗口函数返回的 total）
+    total = rows[0]["total"] if rows else 0
+
+    # 4. 构造 AnnouncementItem 列表
+    items = [
+        AnnouncementItem(
+            announcement_id=row["announcement_id"],
+            content=row["content"],
+            create_time=int(row["create_time"]),  # 已经是 bigint
+            sender_name=row["sender_name"],
+        )
+        for row in rows
+    ]
+
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+async def db_get_group_list(
+        conn: asyncpg.Connection,
+        user_id: int) -> list[dict]:
+    """
+    获取当前用户所在的群聊列表。
+    需要联表查询 conversation 表拿到群名称和头像。
+    """
+    query = """
+        SELECT
+            c.conversation_id,
+            c.conversation_name,
+            c.avatar_url,
+            cm.role,
+            cm.join_time
+        FROM conversation_member cm
+        JOIN conversation c ON cm.conversation_id = c.conversation_id
+        WHERE cm.member_user_id = $1
+          AND c.type = 'group'
+          AND cm.is_active = true
+        ORDER BY cm.join_time DESC; -- 按加入时间倒序排列（或按你业务需求的字段排序）
+    """
+    rows = await conn.fetch(query, user_id)
+    return [dict(row) for row in rows]
+
+
+async def db_resolve_pending_invites_for_group(
+        conn: asyncpg.Connection,
+        conversation_id: int) -> list[int]:
+    """
+    【核心状态机】群邀请状态全局结算函数。 (适配“新管理员不审核老申请”的规则)
+    """
+    query = """
+        WITH invite_stats AS (
+            -- 针对该群所有还在 pending 的邀请，统计它们的“专属审核委员会”的投票情况
+            SELECT
+                gias.invite_id,
+
+                -- 【分母】：当年分配到这个邀请的管理员里，现在还没退群、没被撤职的人数
+                COUNT(gias.admin_id)::int AS eligible_admin_count,
+
+                -- 【分子】：这些合法的管理员里，已经点了 'ignored' 的人数
+                COUNT(CASE WHEN gias.state = 'ignored' THEN 1 END)::int AS ignored_count
+
+            FROM group_invite_admin_state gias
+            -- 核心联表：确保这个管理员现在依然在群里，且依然是管理层
+            -- （因为你改成了物理删除，只要能 JOIN 到 conversation_member，就说明人还在）
+            JOIN conversation_member cm
+              ON gias.admin_id = cm.member_user_id
+              AND cm.conversation_id = $1
+              AND cm.role IN ('owner', 'admin')
+            WHERE gias.invite_id IN (
+                SELECT invite_id FROM group_invite WHERE conversation_id = $1 AND status = 'pending'
+            )
+            GROUP BY gias.invite_id
+        )
+        -- 将符合条件的申请，批量置为 rejected
+        UPDATE group_invite gi
+        SET status = 'rejected'
+        FROM invite_stats stats
+        WHERE gi.invite_id = stats.invite_id
+          AND stats.eligible_admin_count > 0
+          AND stats.ignored_count >= stats.eligible_admin_count
+          AND gi.status = 'pending'
+        RETURNING gi.invite_id;
+    """
+
+    records = await conn.fetch(query, conversation_id)
+    return [record["invite_id"] for record in records]
+
+
+async def db_update_group_name(
+    conn: asyncpg.Connection,
+    conversation_id: int,
+    new_name: str
+) -> None:
+    """
+    更新群聊名称
+    """
+    query = """
+        UPDATE conversation
+        SET conversation_name = $1
+        WHERE conversation_id = $2 AND type = 'group';
+    """
+    await conn.execute(query, new_name, conversation_id)
+
+
+async def db_get_owned_groups(
+        conn: asyncpg.Connection,
+        user_id: int) -> list[str]:
+    """
+    获取用户作为群主的所有群聊名称。
+    """
+    query = """
+        SELECT c.conversation_name
+        FROM conversation_member cm
+        JOIN conversation c ON cm.conversation_id = c.conversation_id
+        WHERE cm.member_user_id = $1
+          AND cm.role = 'owner'
+          AND c.type = 'group'
+          AND c.is_disbanded = false;
+    """
+    rows = await conn.fetch(query, user_id)
+    # 处理可能存在的未命名群聊
+    return [row["conversation_name"] or "未命名群聊" for row in rows]
+
+
+async def db_disband_all_owned_groups(
+        conn: asyncpg.Connection,
+        user_id: int) -> list[int]:
+    """
+    【强力注销专用】批量解散用户作为群主的所有群聊。
+    返回被解散的 conversation_id 列表，以便外层发送系统通知。
+    """
+    # 1. 先查出所有需要解散的群 ID
+    query_get_ids = """
+        SELECT conversation_id
+        FROM conversation_member
+        WHERE member_user_id = $1 AND role = 'owner'
+    """
+    rows = await conn.fetch(query_get_ids, user_id)
+    conv_ids = [row["conversation_id"] for row in rows]
+
+    if not conv_ids:
+        return []
+
+    # 2. 循环复用现成的解散函数
+    for conv_id in conv_ids:
+        # 内部自带了鉴权和事务，直接调就行
+        await db_disband_group(conn, user_id, conv_id)
+
+    return conv_ids

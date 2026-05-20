@@ -15,6 +15,13 @@ from schemas.group import (
     GroupInviteRequest,
     GroupInviteData,
     GroupInviteReviewRequest,
+    GroupAnnouncementListData,
+    GroupAnnouncementsRequest,
+    GroupInfo,
+    GroupListResponse,
+    GroupUpdateNameRequest,
+    GroupBatchInviteRequest,
+    GroupBatchInviteData,
 )
 from services.group_service import (
     create_group_service,
@@ -28,6 +35,10 @@ from services.group_service import (
     invite_to_group_service,
     review_group_invite_service,
     get_pending_group_invites_as_cards,
+    get_group_announcements_service,
+    get_group_list,
+    update_group_name_service,
+    invite_to_group_batch_service,
 )
 
 
@@ -139,6 +150,17 @@ async def invite_to_group(
     return GroupGenericResponse(data=data)
 
 
+@router.post("/invite/batch", summary="批量邀请成员",
+             response_model=GroupGenericResponse[GroupBatchInviteData])
+async def invite_to_group_batch(
+    req: GroupBatchInviteRequest,
+    current_user_id: CurrentUserId,
+    db_session: DBConnection,
+):
+    data = await invite_to_group_batch_service(db_session, current_user_id, req)
+    return GroupGenericResponse(data=data)
+
+
 @router.post(
     "/invite/review", summary="审核邀请", response_model=GroupGenericResponse[None]
 )
@@ -165,3 +187,53 @@ async def list_pending_group_invites(
         "data": cards,
         "total": len(cards)
     }
+
+
+@router.post(
+    "/announcements",  # 注意路径用了复数，避免与已有的 POST /announcement 冲突
+    summary="获取群公告列表",
+    response_model=GroupGenericResponse[GroupAnnouncementListData],
+)
+async def get_group_announcements(  # 函数名也区分一下
+    req: GroupAnnouncementsRequest,
+    current_user_id: CurrentUserId,
+    db_session: DBConnection,
+):
+    data = await get_group_announcements_service(
+        db_session=db_session,
+        current_user_id=current_user_id,
+        conversation_id=req.conversation_id,
+        page=req.page,
+        page_size=req.page_size,
+    )
+    return GroupGenericResponse(data=data)
+
+
+@router.get("", response_model=GroupListResponse, summary="获取群聊列表")
+async def list_groups(
+    current_user_id: CurrentUserId,
+    db_session: DBConnection,
+):
+    """
+    获取当前用户加入的所有群聊列表。
+    包含群聊基本信息、用户在群内的角色以及加入时间。
+    """
+    groups = await get_group_list(db_session, current_user_id)
+    data = [GroupInfo(**g) for g in groups]
+
+    return GroupListResponse(code=200, msg="获取成功", data=data)
+
+
+@router.put("/name", summary="修改群聊名称")
+async def update_group_name(
+    request: GroupUpdateNameRequest,
+    current_user_id: CurrentUserId,
+    db_session: DBConnection,
+):
+    res = await update_group_name_service(
+        db_session=db_session,
+        current_user_id=current_user_id,
+        req=request,
+    )
+    # 假设你有类似 GenericResponse 的统一返回模型
+    return {"code": 200, "msg": "群名称修改成功", "data": res}

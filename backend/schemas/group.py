@@ -1,5 +1,7 @@
 from pydantic import BaseModel, Field
 from typing import Generic, List, Optional, TypeVar
+from datetime import datetime
+from typing import List, Optional
 
 
 T = TypeVar("T")
@@ -13,7 +15,7 @@ class GroupGenericResponse(BaseModel, Generic[T]):
 
 class GroupCreateRequest(BaseModel):
     user_ids: List[int] = Field(..., max_length=50, description="被邀请的好友ID列表")
-    name: str = Field(..., min_length=1, max_length=100, description="群名称")
+    name: str = Field(..., min_length=1, max_length=50, description="群名称")
     avatar: Optional[str] = Field(None, description="群头像")
 
 
@@ -104,3 +106,52 @@ class GroupInviteReviewRequest(BaseModel):
     status: str = Field(...,
                         pattern="^(APPROVED|IGNORED)$",
                         description="审核操作")
+
+
+class GroupAnnouncementListData(BaseModel):
+    items: List[AnnouncementItem] = Field(..., description="公告列表")
+    total: int = Field(..., description="符合条件的总记录数")
+    page: int = Field(..., ge=1, description="当前页码")
+    page_size: int = Field(..., ge=1, le=100, description="每页条数")
+
+
+class GroupAnnouncementsRequest(BaseModel):
+    conversation_id: int = Field(..., gt=0, description="会话ID")
+    page: int = Field(1, ge=1, description="当前页码")
+    page_size: int = Field(20, ge=1, le=100, description="每页数量")
+
+
+class GroupInfo(BaseModel):
+    conversation_id: int = Field(..., description="群聊(会话) ID")
+    conversation_name: Optional[str] = Field(None, description="群聊名称")
+    avatar_url: Optional[str] = Field(None, description="群聊头像")
+    role: str = Field(..., description="用户在该群的角色 (owner/admin/member)")
+    join_time: datetime = Field(..., description="用户加入该群的时间")
+
+
+class GroupListResponse(BaseModel):
+    code: int = Field(200, description="状态码")
+    msg: str = Field("获取成功", description="提示信息")
+    data: List[GroupInfo] = Field(..., description="群聊列表数据")
+
+
+class GroupUpdateNameRequest(BaseModel):
+    conversation_id: int = Field(..., description="群聊会话ID")
+    new_name: str = Field(..., min_length=1, max_length=50, description="新群名称")
+
+
+class GroupBatchInviteRequest(BaseModel):
+    conversation_id: int = Field(..., description="群聊会话ID")
+    user_ids: List[int] = Field(...,
+                                min_length=1,
+                                max_length=50,
+                                description="被邀请的成员ID列表(限制单次最大邀请人数)")
+
+
+class ApplyInfo(BaseModel):
+    user_id: int
+    apply_id: int
+
+
+class GroupBatchInviteData(BaseModel):
+    applies: List[ApplyInfo] = Field(..., description="生成的申请记录列表")

@@ -118,10 +118,25 @@ export const ContactProvider: React.FC<ContactProviderProps> = ({ children }) =>
       }
     };
 
+    const handleRemoteFriendDelete = (e: Event) => {
+      const customEvent = e as CustomEvent;
+      const friendId = customEvent.detail?.friendId;
+      if (friendId) {
+        console.log(`收到删除好友的 WebSocket 事件，清除好友数据 (ID: ${friendId})`);
+        setFriends((prev) => {
+          const updatedFriends = prev.filter(f => f.user_id !== friendId);
+          localStorage.setItem('friend_list_meta', JSON.stringify(updatedFriends));
+          return updatedFriends;
+        });
+      }
+    };
+
     window.addEventListener('remote_friend_accept', handleRemoteFriendAccept);
+    window.addEventListener('remote_friend_delete', handleRemoteFriendDelete);
 
     return () => {
       window.removeEventListener('remote_friend_accept', handleRemoteFriendAccept);
+      window.removeEventListener('remote_friend_delete', handleRemoteFriendDelete);
     };
   }, [isAuthenticated, forceRefresh]);
 

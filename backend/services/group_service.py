@@ -1,6 +1,7 @@
 import asyncpg
 import uuid
-from typing import List, Optional
+import json
+from typing import List, Optional, Dict
 from datetime import datetime, timezone
 from schemas.group import (
     GroupCreateRequest,
@@ -11,6 +12,8 @@ from schemas.group import (
     GroupAnnouncementRequest,
     GroupInviteRequest,
     GroupInviteReviewRequest,
+    GroupUpdateNameRequest,
+    GroupBatchInviteRequest,
 )
 from schemas.message import MessageType
 from core.exceptions import GroupException, GroupErrors
@@ -31,9 +34,13 @@ from db.repositories.group_repo import (
     db_assert_can_disband_group,
     db_clean_group_invites,
     db_assert_can_remove_member,
+    db_get_group_announcements,
+    db_get_group_list,
+    db_update_group_name,
 )
 from schemas.message import SendMessageRequest, MessageType
 from services.message_service import send_message_service
+from db.repositories.friend_repo import db_check_is_friend, db_filter_valid_friends
 
 QUERY_FIND_SYSTEM_PRIVATE_CONV = """
     SELECT c.conversation_id
@@ -69,13 +76,6 @@ async def create_group_service(
         conversation_id=conv_id,
         creator_id=current_user_id,
         member_ids=req.user_ids,
-    )
-
-    # 2. 在群聊内发送创建通知
-    await send_group_creation_notification(
-        conn=db_session,
-        conversation_id=conv_id,
-        creator_id=current_user_id,
     )
 
     return {"conversation_id": conv_id, "name": req.name, "avatar": req.avatar}
@@ -182,7 +182,7 @@ async def manage_group_admin_service(
         req.conversation_id, req.user_id
     )
     if not old_role:
-        raise GroupException(GroupErrors.NotInGroup)
+        raise GroupException(GroupErrors.NotInGroup, message="该成员已不在群聊中")
 
     await db_manage_group_role(
         conn=db_session,
@@ -193,15 +193,6 @@ async def manage_group_admin_service(
     )
     # 发送通知（仅当角色确实发生变化时）
     if old_role != req.role:
-        # 1. 群内通知
-        await send_role_change_group_notification(
-            conn=db_session,
-            conversation_id=req.conversation_id,
-            operator_id=current_user_id,
-            target_user_id=req.user_id,
-            old_role=old_role,
-            new_role=req.role,
-        )
         # 2. 被操作者私聊通知
         await send_role_change_private_notification(
             conn=db_session,
@@ -282,8 +273,6 @@ async def disband_group_service(
         req: GroupGenericRequest) -> None:
     # 1. 提前鉴权（通知必须在删除前发送）
     await db_assert_can_disband_group(db_session, current_user_id, req.conversation_id)
-    # 2. 发送群内解散通知
-    await send_group_disbanded_notification(db_session, req.conversation_id, current_user_id)
     # 3. 清理群相关邀请数据（可选）
     await db_clean_group_invites(db_session, req.conversation_id)
     # 4. 执行解散
@@ -308,8 +297,13 @@ async def post_group_announcement_service(
         conversation_id=req.conversation_id,
         local_id=str(uuid.uuid4()),
         message_content=f"[群公告] {req.msg}",
-        msg_type="text",
+        msg_type="notify",
         quote_message_id=None,
+        extra_data={
+            "action": "group_announcement",
+            "announcement_id": announcement_id,
+            "content": req.msg  # 方便前端直接拿纯净的公告内容去渲染特殊 UI
+        }
     )
     # 调用 message 服务
     send_res = await send_message_service(db_session, current_user_id, msg_req)
@@ -324,6 +318,16 @@ async def invite_to_group_service(
         db_session: asyncpg.Connection,
         current_user_id: int,
         req: GroupInviteRequest) -> dict:
+
+    # ========== 新增：好友关系鉴权 ==========
+    is_friend = await db_check_is_friend(db_session, current_user_id, req.user_id)
+    if not is_friend:
+        # 使用统一的 GroupException 格式
+        raise GroupException(
+            GroupErrors.PermissionDenied,
+            "权限不足：只能邀请自己的好友加入群聊")
+    # ========================================
+
     # 1. 创建入群申请记录（邀请制）
     invite_id = await db_invite_to_group(
         conn=db_session,
@@ -379,6 +383,91 @@ async def invite_to_group_service(
             req=msg_req
         )
     return {"apply_id": invite_id}
+
+
+async def invite_to_group_batch_service(
+        db_session: asyncpg.Connection,
+        current_user_id: int,
+        req: GroupBatchInviteRequest) -> dict:
+
+    # ========== 新增：批量好友过滤 ==========
+    valid_friend_ids = await db_filter_valid_friends(
+        db_session, current_user_id, req.user_ids
+    )
+
+    if not valid_friend_ids:
+        # 如果传过来的所有 ID 都不是当前用户的好友，直接按照统一格式阻断
+        raise GroupException(
+            GroupErrors.PermissionDenied,
+            "权限不足：只能邀请自己的好友加入群聊")
+    # ========================================
+
+    # 1. 批量创建入群申请记录（使用事务保证数据一致性）
+    apply_records = []
+    async with db_session.transaction():
+        for invitee_id in valid_friend_ids:
+            # 过滤掉自己邀请自己的情况（容错）
+            if invitee_id == current_user_id:
+                continue
+
+            # 复用你现有的 DB 插入逻辑，这样不会破坏已有的 group_invite_admin_state 等关联表逻辑
+            invite_id = await db_invite_to_group(
+                conn=db_session,
+                inviter_id=current_user_id,
+                conversation_id=req.conversation_id,
+                invitee_id=invitee_id,
+            )
+            apply_records.append(
+                {"user_id": invitee_id, "apply_id": invite_id})
+
+    # 如果所有有效邀请都被过滤了，直接返回
+    if not apply_records:
+        return {"applies": []}
+
+    # 2. 获取邀请人姓名
+    inviter_name = await db_session.fetchval(
+        QUERY_GET_USERNAME_BY_ID, current_user_id
+    )
+
+    # 3. 获取管理员和群主
+    admin_ids = await db_get_group_admins(db_session, req.conversation_id)
+
+    # 4. 为每个管理员发送私聊卡片通知
+    for admin_id in admin_ids:
+        conv_id = await db_session.fetchval(
+            QUERY_FIND_SYSTEM_PRIVATE_CONV,
+            admin_id
+        )
+
+        if conv_id is None:
+            continue  # 宽容处理：如果有管理员缺失系统会话，跳过他，不要阻塞其他人的通知
+
+        # 4.2 为当前管理员批量发送卡片（每个人一张卡片，方便前端逐个点击同意/拒绝）
+        for apply_info in apply_records:
+            msg_req = SendMessageRequest(
+                conversation_id=conv_id,
+                local_id=str(uuid.uuid4()),
+                message_content="[收到一条入群申请]",
+                msg_type=MessageType.CARD,
+                extra_data={
+                    "card_type": "group_apply",
+                    "apply_id": apply_info["apply_id"],
+                    "applicant_id": apply_info["user_id"],
+                    "inviter_id": current_user_id,
+                    "inviter_name": inviter_name,
+                    "conversation_id": req.conversation_id,
+                    "status": "pending"
+                }
+            )
+
+            # 4.3 发送消息
+            await send_message_service(
+                db_session=db_session,
+                user_id=-2,
+                req=msg_req
+            )
+
+    return {"applies": apply_records}
 
 
 async def notify_other_admins_invite_approved(
@@ -454,70 +543,6 @@ async def notify_other_admins_invite_approved(
             print(f"发送通知给管理员 {admin_id} 失败: {e}")
 
 
-async def send_group_invite_approved_notification(
-    conn: asyncpg.Connection,
-    invite_id: int,
-) -> None:
-    """
-    在群聊中发送系统通知：“邀请人 把 被邀请人 拉入了群聊”
-    使用系统助手 -2 发送 NOTIFY 类型消息。
-    """
-    # 1. 查询邀请详情（群ID、邀请人、被邀请人）
-    invite_info = await conn.fetchrow(
-        """
-        SELECT conversation_id, inviter_id, invitee_id
-        FROM group_invite
-        WHERE invite_id = $1
-        """,
-        invite_id,
-    )
-    if not invite_info:
-        # 邀请不存在，静默返回
-        return
-
-    conversation_id = invite_info["conversation_id"]
-    inviter_id = invite_info["inviter_id"]
-    invitee_id = invite_info["invitee_id"]
-
-    # 2. 获取邀请人和被邀请人的显示名称（优先昵称，否则用 user_id）
-    async def get_user_display_name(user_id: int) -> str:
-        row = await conn.fetchrow(
-            QUERY_GET_USERNAME_BY_ID,
-            user_id,
-        )
-        if row:
-            # 假设有 nickname 字段，否则用 username，最后用 user_id
-            return row.get("username") or str(user_id)
-        return str(user_id)
-
-    inviter_name = await get_user_display_name(inviter_id)
-    invitee_name = await get_user_display_name(invitee_id)
-
-    # 3. 构造消息文本
-    message_text = f"{inviter_name} 把 {invitee_name} 拉入了群聊"
-
-    # 4. 构造 NOTIFY 消息请求
-    send_req = SendMessageRequest(
-        conversation_id=conversation_id,          # 在群聊中发送
-        local_id=str(uuid.uuid4()),
-        message_content=message_text,
-        msg_type=MessageType.NOTIFY,
-        extra_data={
-            "action": "group_member_invited",
-            "inviter_id": inviter_id,
-            "invitee_id": invitee_id,
-            "invite_id": invite_id,
-        }
-    )
-
-    # 5. 调用已有的消息发送服务（发送者固定为系统助手 -2）
-    try:
-        await send_message_service(conn, -2, send_req)
-    except Exception as e:
-        # 记录日志但不影响主流程
-        print(f"发送群邀请通知失败: {e}")
-
-
 async def notify_invitee_approved(
     conn: asyncpg.Connection,
     invite_id: int,
@@ -588,10 +613,6 @@ async def review_group_invite_service(
             handled_by_user_id=current_user_id,
         )
 
-        await send_group_invite_approved_notification(
-            conn=db_session,
-            invite_id=req.apply_id,
-        )
         # 通知被邀请人：申请已通过
         await notify_invitee_approved(
             conn=db_session,
@@ -676,96 +697,6 @@ async def notify_members_added_to_group(
         except Exception as e:
             # 记录日志，不影响主流程
             print(f"发送群创建通知给成员 {member_id} 失败: {e}")
-
-
-async def send_group_creation_notification(
-    conn: asyncpg.Connection,
-    conversation_id: int,
-    creator_id: int,
-) -> None:
-    """
-    在新建的群聊中发送系统通知：“xxx 创建了群聊”
-    """
-    # 1. 获取创建者名称
-    creator_name = await conn.fetchval(
-        QUERY_GET_USERNAME_BY_ID,
-        creator_id,
-    )
-    if not creator_name:
-        creator_name = str(creator_id)
-
-    message_text = f"{creator_name} 创建了群聊"
-
-    send_req = SendMessageRequest(
-        conversation_id=conversation_id,
-        local_id=str(uuid.uuid4()),
-        message_content=message_text,
-        msg_type=MessageType.NOTIFY,
-        extra_data={
-            "action": "group_created",
-            "creator_id": creator_id,
-        }
-    )
-
-    try:
-        await send_message_service(conn, -2, send_req)
-    except Exception as e:
-        print(f"发送群创建系统通知失败: {e}")
-
-
-async def send_role_change_group_notification(
-    conn: asyncpg.Connection,
-    conversation_id: int,
-    operator_id: int,
-    target_user_id: int,
-    old_role: str,
-    new_role: str,
-) -> None:
-    """
-    在群内发送角色变更的系统通知
-    """
-    # 获取操作者和目标用户的名称
-    operator_name = await conn.fetchval(
-        QUERY_GET_USERNAME_BY_ID, operator_id
-    )
-    target_name = await conn.fetchval(
-        QUERY_GET_USERNAME_BY_ID, target_user_id
-    )
-    if not operator_name:
-        operator_name = str(operator_id)
-    if not target_name:
-        target_name = str(target_user_id)
-
-    # 根据角色变更构造消息文本
-    if new_role == "owner":
-        message_text = f"{operator_name} 将群主转让给 {target_name}"
-        action = "group_owner_transferred"
-    elif new_role == "admin" and old_role == "member":
-        message_text = f"{operator_name} 设置 {target_name} 为管理员"
-        action = "group_admin_set"
-    elif new_role == "member" and old_role == "admin":
-        message_text = f"{operator_name} 撤销了 {target_name} 的管理员"
-        action = "group_admin_unset"
-    else:
-        return  # 无变化则不通知
-
-    send_req = SendMessageRequest(
-        conversation_id=conversation_id,
-        local_id=str(uuid.uuid4()),
-        message_content=message_text,
-        msg_type=MessageType.NOTIFY,
-        extra_data={
-            "action": action,
-            "operator_id": operator_id,
-            "target_user_id": target_user_id,
-            "old_role": old_role,
-            "new_role": new_role,
-        }
-    )
-    try:
-        await send_message_service(conn, -2, send_req)
-    except Exception as e:
-        print(f"通知发送失败: {e}")
 
 
 async def send_role_change_private_notification(
@@ -879,26 +810,56 @@ async def send_leave_group_notification(
     await send_message_service(conn, -2, send_req)
 
 
-async def send_group_disbanded_notification(
-    conn: asyncpg.Connection,
+async def get_group_announcements_service(
+    db_session: asyncpg.Connection,
+    current_user_id: int,
     conversation_id: int,
-    operator_id: int,
-) -> None:
-    """在群内发送‘群聊已解散’的系统通知"""
-    operator_name = await conn.fetchval(
-        QUERY_GET_USERNAME_BY_ID, operator_id
-    ) or str(operator_id)
-
-    message_text = f"{operator_name} 已解散该群聊"
-
-    send_req = SendMessageRequest(
+    page: int = 1,
+    page_size: int = 20,
+) -> dict:
+    """
+    获取群公告列表服务。
+    """
+    return await db_get_group_announcements(
+        conn=db_session,
+        user_id=current_user_id,
         conversation_id=conversation_id,
-        local_id=str(uuid.uuid4()),
-        message_content=message_text,
-        msg_type=MessageType.NOTIFY,
-        extra_data={
-            "action": "group_disbanded",
-            "operator_id": operator_id,
-        }
+        page=page,
+        page_size=page_size,
     )
-    await send_message_service(conn, -2, send_req)
+
+
+async def get_group_list(
+        db_session: asyncpg.Connection,
+        current_user_id: int) -> List[Dict]:
+    """
+    获取当前用户加入的群聊列表。
+    """
+    groups = await db_get_group_list(db_session, current_user_id)
+    return groups
+
+
+async def update_group_name_service(
+    db_session: asyncpg.Connection,
+    current_user_id: int,
+    req: GroupUpdateNameRequest
+) -> dict:
+    """处理修改群聊名称的业务逻辑"""
+    # 1. 校验权限：仅 owner 和 admin 可以修改
+    query_role = """
+        SELECT role FROM conversation_member
+        WHERE conversation_id = $1 AND member_user_id = $2
+    """
+    role = await db_session.fetchval(query_role, req.conversation_id, current_user_id)
+
+    if not role:
+        # 请替换为你的业务异常类，返回 403 或 404
+        raise GroupException(GroupErrors.NotInGroup)
+    if role not in ("owner", "admin"):
+        # 如果你有定义 GroupException 和状态码映射，请抛出对应 403 的异常
+        raise GroupException(GroupErrors.PermissionDenied)
+
+    # 2. 更新数据库中的名称
+    await db_update_group_name(db_session, req.conversation_id, req.new_name)
+
+    return {"conversation_id": req.conversation_id, "new_name": req.new_name}

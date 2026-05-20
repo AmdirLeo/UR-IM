@@ -94,13 +94,13 @@ export const ChatList: React.FC<ChatListProps> = ({ activeChatId, onSelectChat, 
           } else {
             // B. 临时会话/非好友兜底
             chatName = conv.name || `User ${targetId}`;
-            chatAvatarUrl = conv.avatar_url || null;
+            chatAvatarUrl = conv.avatar_url || (conv as any).conversation_avatar || null;
           }
         }
       } else if (conv.type === 'group') {
         // --- 【群聊逻辑】 ---
         // 严格使用 interface 中定义的 name 和 avatar_url
-        chatName = conv.name || `群聊 ${conv.conversation_id}`;
+        chatName = (conv as any).conversation_name || conv.name || `群聊 ${conv.conversation_id}`;
         chatAvatarUrl = conv.avatar_url || null;
       }
 
@@ -188,7 +188,7 @@ export const ChatList: React.FC<ChatListProps> = ({ activeChatId, onSelectChat, 
             <React.Fragment key={chat.id}>
               {showDivider && (
                 <div className="flex items-center px-4 py-1.5 bg-panel border-t border-b border-primary">
-                  <span className="text-xs text-tertiary">Muted conversations</span>
+                  <span className="text-xs text-tertiary">Pinned conversations</span>
                 </div>
               )}
               <div

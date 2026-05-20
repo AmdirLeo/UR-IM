@@ -46,7 +46,7 @@ export interface FriendInfo {
   tags: string[];
 }
 
-export interface FriendListResponse {
+export interface FriendResponse {
   code: number;
   msg: string;
   data: FriendInfo[];

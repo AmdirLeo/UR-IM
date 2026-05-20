@@ -37,8 +37,13 @@ async def db_send_message(
     # 1. 权限校验：你必须在这个会话里才能发消息
     check_member_query = """
         SELECT EXISTS(
-            SELECT 1 FROM conversation_member
-            WHERE conversation_id = $1 AND member_user_id = $2 AND is_active = true
+            SELECT 1
+            FROM conversation_member cm
+            JOIN user_account u ON cm.member_user_id = u.user_id
+            WHERE conversation_id = $1
+              AND member_user_id = $2
+              AND is_active = true
+              AND u.is_deleted = false
         );
     """
     is_member = await conn.fetchval(check_member_query, conversation_id, sender_id)
@@ -133,10 +138,6 @@ async def db_mark_conversation_as_read(
     清除特定会话的未读红点（已读上报）
     需要同时更新 inbox 的状态和 member 表的 read_index 水位线
     """
-    # 确保用户在这个会话里
-    check_query = QUERY_CHECK_MEMBER_EXISTS
-    if not await conn.fetchval(check_query, conversation_id, user_id):
-        raise MessageException(MessageErrors.NotInConversation)
 
     async with conn.transaction():
         # 把收件箱里的该会话的所有未读消息标记为已读
@@ -229,6 +230,8 @@ async def db_get_message_history(
             cm.sender_id,
             cm.create_time,
             m.quote_id,
+            u_msg.username AS sender_name,
+            u_quote.username AS quote_sender_name,
 
             (
                 SELECT COUNT(1)
@@ -242,6 +245,11 @@ async def db_get_message_history(
         FROM conversation_message cm
         JOIN message m ON cm.msg_id = m.msg_id
         JOIN user_inbox ui ON ui.msg_id = m.msg_id AND ui.user_id = $1 AND ui.conversation_id = $2
+
+        LEFT JOIN user_account u_msg ON cm.sender_id = u_msg.user_id
+        LEFT JOIN conversation_message qcm ON m.quote_id = qcm.msg_id AND qcm.conversation_id = $2
+        LEFT JOIN user_account u_quote ON qcm.sender_id = u_quote.user_id
+
         WHERE cm.conversation_id = $2  -- 👈 增加规范的 WHERE 条件，防止游标拼接出错
     """
 
@@ -260,7 +268,8 @@ async def db_get_message_history(
     else:
         # 第一次打开，没有游标
         rows = await conn.fetch(
-            query + f" ORDER BY cm.seq_id DESC LIMIT {limit};", user_id, conversation_id
+            query +
+            f" ORDER BY cm.seq_id DESC LIMIT {limit};", user_id, conversation_id
         )
 
     # 4. 格式化返回
@@ -284,6 +293,8 @@ async def db_get_message_history(
                 "create_time": row["create_time"],
                 "quote_msg_id": row["quote_id"],
                 "quote_num": row["quote_num"],
+                "sender_name": row["sender_name"],
+                "quote_sender_name": row["quote_sender_name"],
             }
         )
 
@@ -372,10 +383,15 @@ async def db_filter_messages(
             m.msg_body,
             cm.create_time,
             cm.seq_id,
-            m.quote_id
+            m.quote_id,
+            u_msg.username AS sender_name,
+            u_quote.username AS quote_sender_name
         FROM user_inbox ui
         JOIN message m ON ui.msg_id = m.msg_id
         JOIN conversation_message cm ON m.msg_id = cm.msg_id AND cm.conversation_id = ui.conversation_id
+        LEFT JOIN user_account u_msg ON cm.sender_id = u_msg.user_id
+        LEFT JOIN conversation_message qcm ON m.quote_id = qcm.msg_id AND qcm.conversation_id = ui.conversation_id
+        LEFT JOIN user_account u_quote ON qcm.sender_id = u_quote.user_id
         WHERE ui.user_id = $1 AND ui.conversation_id = $2
     """
 
@@ -452,6 +468,8 @@ async def db_filter_messages(
                 "created_at": (
                     row["create_time"].isoformat() if row["create_time"] else None),
                 "reply_to_id": row["quote_id"],
+                "sender_name": row.get("sender_name"),
+                "quote_sender_name": row.get("quote_sender_name"),
             })
 
     return result
@@ -492,14 +510,11 @@ async def db_sync_conversations(
         SELECT
             c.conversation_id,
             c.type,
-            c.conversation_name,
+            c.conversation_name AS name,
             c.avatar_url,
             -- 动态判断存活状态
             -- 如果左连表能连上 member 表，说明我还在里面；连不上，说明我被踢了/退群了
-            CASE
-                WHEN cm.member_user_id IS NOT NULL AND cm.is_active = true THEN 'normal'
-                ELSE 'abnormal'
-            END AS status,
+            'normal' AS status,
 
             COALESCE(cm.is_pinned, false) AS is_pinned,
             COALESCE(cm.is_muted, false) AS is_muted,
@@ -529,7 +544,8 @@ async def db_sync_conversations(
         FROM my_all_convs mc
         JOIN conversation c ON mc.conversation_id = c.conversation_id
         LEFT JOIN private_targets pt ON c.conversation_id = pt.conversation_id AND c.type = 'private'
-
+        LEFT JOIN user_account u_self ON u_self.user_id = $1
+        LEFT JOIN user_account u_target ON pt.target_id = u_target.user_id AND c.type = 'private'
         -- 使用 LEFT JOIN 试探性地去 member 表里找我
         LEFT JOIN conversation_member cm ON c.conversation_id = cm.conversation_id AND cm.member_user_id = $1
 
@@ -548,6 +564,10 @@ async def db_sync_conversations(
                   AND cm_sys.member_user_id IN (-1, -2)
             )
         )
+        AND cm.member_user_id IS NOT NULL
+        AND cm.is_active = true
+        AND u_self.is_deleted IS NOT TRUE
+        AND (c.type != 'private' OR u_target.is_deleted IS NOT TRUE)
         ORDER BY c.last_msg_time DESC NULLS LAST;
     """
 

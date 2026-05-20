@@ -12,6 +12,9 @@ export interface LocalMessage extends Partial<HistoryMessageItem> {
   msg_content: string;
   create_time: string;
   sender_id: number;
+  sender_name?: string;
+  quote_sender_name?: string;
+  extra?: Record<string, any>;
 }
 
 export const useChat = (currentUserId: number) => {
@@ -73,9 +76,13 @@ export const useChat = (currentUserId: number) => {
       const newDict = { ...prev };
       let changed = false;
       messages.forEach(msg => {
-        if (msg.msg_id && !newDict[msg.msg_id]) {
-          newDict[msg.msg_id] = msg as LocalMessage;
-          changed = true;
+        if (msg.msg_id) {
+          const existing = newDict[msg.msg_id];
+          // 👈 核心修改：如果字典里没这条消息，或者旧消息没名字但新消息有，就执行更新！
+          if (!existing || (!existing.sender_name && msg.sender_name)) {
+            newDict[msg.msg_id] = msg as LocalMessage;
+            changed = true;
+          }
         }
       });
       return changed ? newDict : prev;
@@ -93,16 +100,14 @@ export const useChat = (currentUserId: number) => {
 
     if (missingIds.length === 0) return;
 
-    await Promise.all(missingIds.map(async (id) => {
+    for (const id of missingIds) {
       try {
-        // 【修正 1】：必须传入真实的 conversationId，否则后端会报权限错误
         const res = await chatApi.getMessageHistory({ 
           conversation_id: conversationId, 
-          start_msg_id: id + 1, // 因为后端的游标是 < msg_id，所以查特定 id 需要 +1
+          start_msg_id: id + 1, 
           limit: 1 
         });
 
-        // 【修正 2】：使用与 loadMessageHistory 相同的安全解包逻辑
         const historyArray = Array.isArray(res) ? res : ((res as any).data || []);
         const msg = historyArray[0];
 
@@ -112,7 +117,7 @@ export const useChat = (currentUserId: number) => {
       } catch (e) {
         console.warn(`无法补全消息内容 ${id}`, e);
       }
-    }));
+    }
   }, [quotedMessagesMap, updateQuoteDict]);
 
   // Store messages by conversation_id, lazily initialized from localStorage
@@ -143,24 +148,6 @@ export const useChat = (currentUserId: number) => {
     }
   }, [messagesMap, currentUserId]);
 
-  /**
-   * Sort conversations:
-   * 1. Pinned conversations first
-   * 2. Then by last_msg_send_time (descending)
-   */
-  const sortedConversations = useMemo(() => {
-    return [...conversations].sort((a, b) => {
-      // 1. Pinned
-      if (a.pinned && !b.pinned) return -1;
-      if (!a.pinned && b.pinned) return 1;
-
-      // 2. Sort by time
-      const timeA = a.last_msg_send_time ? new Date(a.last_msg_send_time).getTime() : 0;
-      const timeB = b.last_msg_send_time ? new Date(b.last_msg_send_time).getTime() : 0;
-      return timeB - timeA;
-    });
-  }, [conversations]);
-
   const loadConversations = useCallback(async () => {
     try {
       const response = await chatApi.syncConversations();
@@ -182,6 +169,37 @@ export const useChat = (currentUserId: number) => {
       console.error('Failed to load conversations', err);
     }
   }, []);
+
+  // Listen for real-time group join/leave events to update the conversation list
+  useEffect(() => {
+    const handleRemoteGroupJoin = () => {
+      loadConversations();
+    };
+
+    window.addEventListener('remote_group_join', handleRemoteGroupJoin);
+    
+    return () => {
+      window.removeEventListener('remote_group_join', handleRemoteGroupJoin);
+    };
+  }, [loadConversations]);
+  
+  /**
+   * Sort conversations:
+   * 1. Pinned conversations first
+   * 2. Then by last_msg_send_time (descending)
+   */
+  const sortedConversations = useMemo(() => {
+    return [...conversations].sort((a, b) => {
+      // 1. Pinned
+      if (a.pinned && !b.pinned) return -1;
+      if (!a.pinned && b.pinned) return 1;
+
+      // 2. Sort by time
+      const timeA = a.last_msg_send_time ? new Date(a.last_msg_send_time).getTime() : 0;
+      const timeB = b.last_msg_send_time ? new Date(b.last_msg_send_time).getTime() : 0;
+      return timeB - timeA;
+    });
+  }, [conversations]);
 
   const loadMessageHistory = useCallback(async (conversationId: number, startMsgId?: number, limit: number = 50) => {
     try {
@@ -288,8 +306,9 @@ export const useChat = (currentUserId: number) => {
       const res = await chatApi.sendMessage(reqPayload);
 
       if ((res.code === 0 || res.code === 200) && res.data) {
-        const { msg_id, server_time } = res.data;
-        const finalMessage = { ...optimisticMessage, msg_id, create_time: server_time };
+        const { msg_id, server_time, sender_name, quote_sender_name } = res.data;
+        const finalMessage = { ...optimisticMessage, msg_id, create_time: server_time, sender_name,
+            quote_sender_name };
 
         let isDuplicate = false; // 设置一个局部信号枪
 
@@ -382,38 +401,61 @@ export const useChat = (currentUserId: number) => {
 
           // 2. 如果它引用了别人，帮别人把引用计数减 1
           if (msgToDelete && msgToDelete.quote_msg_id) {
+             const targetQuoteId = msgToDelete.quote_msg_id;
+
              updatedMessages = updatedMessages.map(m =>
-               m.msg_id === msgToDelete.quote_msg_id
+               m.msg_id === targetQuoteId
                  ? { ...m, quote_num: Math.max(0, (m.quote_num || 0) - 1) }
                  : m
              );
              
              // 同步更新全局的引用字典
-             if (msgToDelete && msgToDelete.quote_msg_id) {
-                const targetQuoteId = msgToDelete.quote_msg_id;
-                
-                updatedMessages = updatedMessages.map(m =>
-                  m.msg_id === targetQuoteId
-                    ? { ...m, quote_num: Math.max(0, (m.quote_num || 0) - 1) }
-                    : m
-                );
-                
-                // 使用 prev 函数式更新，不依赖外部的 quotedMessagesMap，并保持对象不可变
-                setQuotedMessagesMap(prevDict => {
-                   const qMsg = prevDict[targetQuoteId];
-                   if (qMsg && qMsg.quote_num) {
-                      return {
-                         ...prevDict,
-                         [targetQuoteId]: {
-                            ...qMsg,
-                            quote_num: Math.max(0, qMsg.quote_num - 1)
-                         }
-                      };
-                   }
-                   return prevDict;
-                });
-             }
+             // 使用 prev 函数式更新，不依赖外部的 quotedMessagesMap，并保持对象不可变
+             setQuotedMessagesMap(prevDict => {
+                const qMsg = prevDict[targetQuoteId];
+                if (qMsg && qMsg.quote_num) {
+                   return {
+                      ...prevDict,
+                      [targetQuoteId]: {
+                         ...qMsg,
+                         quote_num: Math.max(0, qMsg.quote_num - 1)
+                      }
+                   };
+                }
+                return prevDict;
+             });
           }
+
+          // 3. Update the conversations' last message if we just deleted the latest one
+          setConversations(prevConvs => {
+            return prevConvs.map(conv => {
+              if (conv.conversation_id === conversationId) {
+                if (conv.last_msg_id === msgId || conv.last_msg_content === msgToDelete?.msg_content) {
+                  const newLastMsg = updatedMessages[updatedMessages.length - 1];
+                  if (newLastMsg) {
+                    return {
+                      ...conv,
+                      last_msg_id: newLastMsg.msg_id,
+                      last_msg_content: newLastMsg.msg_content,
+                      last_msg_send_time: newLastMsg.create_time,
+                      last_msg_sender_id: newLastMsg.sender_id,
+                      last_msg_type: newLastMsg.msg_type,
+                    };
+                  } else {
+                    return {
+                      ...conv,
+                      last_msg_id: undefined,
+                      last_msg_content: '',
+                      last_msg_send_time: undefined,
+                      last_msg_sender_id: undefined,
+                      last_msg_type: undefined,
+                    };
+                  }
+                }
+              }
+              return conv;
+            });
+          });
 
           return {
             ...prev,
@@ -468,6 +510,8 @@ export const useChat = (currentUserId: number) => {
       create_time: msgData.create_time,
       sender_id: msgData.sender_id,
       quote_msg_id: msgData.quote_message_id,
+      sender_name: msgData.sender_name, 
+      quote_sender_name: msgData.quote_sender_name,
       isSending: false,
       isFailed: false,
     };
@@ -515,7 +559,17 @@ export const useChat = (currentUserId: number) => {
           const isCurrentActiveChat = activeChatIdRef.current === convId;
           
           // 如果不是我自己发的，且我没在看这个会话，才增加未读数！
-          const shouldAddUnread = !isOwnMessage && !isCurrentActiveChat; 
+          let shouldAddUnread = !isOwnMessage && !isCurrentActiveChat; 
+
+          // 1. 如果是系统通知（-1）或群助手（-2），一律不增加未读数（解决退群/被踢等通知导致 +1）
+          if (newMsg.msg_type === 'notify' && (newMsg.sender_id === -2 || newMsg.sender_id === -1)) {
+             shouldAddUnread = false;
+          }
+
+          // 2. 如果当前会话状态已经是 abnormal（已退群/被踢），不再接受任何新消息的未读提醒
+          if (conv.status === 'abnormal') {
+            shouldAddUnread = false;
+          }
 
           return {
             ...conv,
